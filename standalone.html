@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Automation Survival Calculator</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #141417; color: #e8e8e8; font-family: 'Inter', -apple-system, sans-serif; }
+input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 6px; background: #2a2a30; border-radius: 3px; outline: none; }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #6b8afd; cursor: pointer; }
+input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: #6b8afd; cursor: pointer; border: none; }
+input[type="checkbox"] { accent-color: #6b8afd; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+const { useState, useMemo, createElement: h } = React;
+const fmt = (n) => n.toLocaleString("fi-FI", { maximumFractionDigits: 0 });
+
+function Slider({ label, value, onChange, min, max, step = 1, unit = "", format, tooltip }) {
+  const display = format ? format(value) : unit === "\u20ac" ? "\u20ac" + fmt(value) : unit === "%" ? value + "%" : value + unit;
+  return h("div", { style: { marginBottom: 16 } },
+    h("div", { style: { display: "flex", justifyContent: "space-between", marginBottom: 4 } },
+      h("span", { style: { color: "#c4c4c4", fontSize: 13 } }, label,
+        tooltip && h("span", { title: tooltip, style: { marginLeft: 5, color: "#555", cursor: "help", fontSize: 11, border: "1px solid #444", borderRadius: "50%", display: "inline-block", width: 15, height: 15, textAlign: "center", lineHeight: "14px" } }, "?")),
+      h("span", { style: { color: "#e8e8e8", fontSize: 13, fontWeight: 600 } }, display)),
+    h("input", { type: "range", min, max, step, value, onChange: (e) => onChange(Number(e.target.value)), style: { width: "100%", accentColor: "#6b8afd" } }));
+}
+
+function ResultCard({ label, value, sublabel, warn }) {
+  return h("div", { style: { background: warn ? "rgba(200,80,60,0.08)" : "rgba(107,138,253,0.06)", border: warn ? "1px solid rgba(200,80,60,0.2)" : "1px solid rgba(107,138,253,0.15)", borderRadius: 10, padding: "14px 16px", flex: 1, minWidth: 180 } },
+    h("div", { style: { color: "#999", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.5 } }, label),
+    h("div", { style: { color: warn ? "#c85040" : "#6b8afd", fontSize: 26, fontWeight: 700, fontFamily: "'JetBrains Mono', 'SF Mono', monospace", marginTop: 4 } }, value),
+    sublabel && h("div", { style: { color: "#777", fontSize: 11, marginTop: 2 } }, sublabel));
+}
+
+function finnishCapGainsTax(gw, cbr) {
+  const g = gw * (1 - cbr); if (g <= 0) return 0;
+  return Math.min(g, 30000) * 0.30 + Math.max(0, g - 30000) * 0.34;
+}
+function grossForNet(net, cbr) {
+  let lo = net, hi = net * 2;
+  for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (m - finnishCapGainsTax(m, cbr) < net) lo = m; else hi = m; }
+  return (lo + hi) / 2;
+}
+function pensionAccrualRate(a) { return a < 53 ? 0.015 : a <= 62 ? 0.019 : 0.015; }
+
+function mulberry32(seed) {
+  let s = seed | 0;
+  return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function normalRandom(rng) {
+  const u1 = rng(), u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1 || 1e-10)) * Math.cos(2 * Math.PI * u2);
+}
+function safetyNetBenefit(months, grossSalary, workYrs) {
+  const has = workYrs >= 0.5;
+  if (has && months < 13) return Math.min(grossSalary * 0.58, 2500) + 400;
+  return 800 + 400;
+}
+
+function runDepletion(startP, startC, retFn, ageAt, penAge, expPre, expPost, tax, safety, grossSal, workYrs) {
+  let dep = startP, depC = startC, mo = 0;
+  const yearly = [startP];
+  while (dep > 0 && mo < 1200) {
+    dep *= 1 + retFn(mo);
+    const curAge = ageAt + mo / 12;
+    let exp = curAge >= penAge ? expPost : expPre;
+    if (safety) exp = Math.max(0, exp - safetyNetBenefit(mo, grossSal, workYrs));
+    if (exp <= 0) { const ty = Math.ceil((1200 - mo) / 12); for (let y = 0; y < ty; y++) yearly.push(dep); mo = 1200; break; }
+    let gn = exp;
+    if (tax) { const cbr = Math.min(1, depC / Math.max(1, dep)); gn = grossForNet(exp, cbr); }
+    dep -= gn;
+    depC -= gn * (tax ? Math.min(1, depC / Math.max(1, dep + gn)) : 1);
+    depC = Math.max(0, depC); mo++;
+    if (mo % 12 === 0) yearly.push(Math.max(0, dep));
+  }
+  return { months: mo, yearly };
+}
+
+function PortfolioChart({ timeline, mcBands, automationYear, lifeExpectancy, pensionStartAge, ageAtAutomation }) {
+  const W = 600, H = 280, pad = { top: 20, right: 20, bottom: 40, left: 65 };
+  const cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom;
+  const totalYears = lifeExpectancy - ageAtAutomation;
+  if (totalYears <= 0) return null;
+  const maxVal = Math.max(...timeline.map(v => v), ...(mcBands ? mcBands.map(b => b.p90) : [0]), 1);
+  const x = (yi) => pad.left + (yi / totalYears) * cw;
+  const y = (v) => pad.top + ch - (Math.max(0, v) / maxVal) * ch;
+  const penYI = Math.max(0, pensionStartAge - ageAtAutomation);
+  const yTicks = []; for (let i = 0; i <= 4; i++) yTicks.push((maxVal / 4) * i);
+  const xTicks = []; for (let yr = 0; yr <= totalYears; yr += 5) xTicks.push(yr);
+  if (xTicks[xTicks.length - 1] !== totalYears) xTicks.push(totalYears);
+  const linePath = timeline.slice(0, totalYears + 1).map((v, i) => (i === 0 ? "M" : "L") + x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" ");
+  let bandP10P90 = "", bandP25P75 = "", mcMedianPath = "";
+  if (mcBands && mcBands.length > 0) {
+    const pts = mcBands.slice(0, totalYears + 1);
+    bandP10P90 = "M" + pts.map((b, i) => x(i).toFixed(1) + "," + y(b.p10).toFixed(1)).join(" L") + " L" + [...pts].reverse().map((b, i) => x(totalYears - i).toFixed(1) + "," + y(b.p90).toFixed(1)).join(" L") + " Z";
+    bandP25P75 = "M" + pts.map((b, i) => x(i).toFixed(1) + "," + y(b.p25).toFixed(1)).join(" L") + " L" + [...pts].reverse().map((b, i) => x(totalYears - i).toFixed(1) + "," + y(b.p75).toFixed(1)).join(" L") + " Z";
+    mcMedianPath = pts.map((b, i) => (i === 0 ? "M" : "L") + x(i).toFixed(1) + "," + y(b.p50).toFixed(1)).join(" ");
+  }
+  const children = [];
+  yTicks.forEach((val, i) => children.push(h("line", { key: "g" + i, x1: pad.left, x2: W - pad.right, y1: y(val), y2: y(val), stroke: "#2a2a2e", strokeWidth: 1 })));
+  if (mcBands) {
+    children.push(h("path", { key: "b1", d: bandP10P90, fill: "rgba(107,138,253,0.07)" }));
+    children.push(h("path", { key: "b2", d: bandP25P75, fill: "rgba(107,138,253,0.13)" }));
+    children.push(h("path", { key: "b3", d: mcMedianPath, fill: "none", stroke: "#6b8afd", strokeWidth: 1.5, strokeDasharray: "4,3", opacity: 0.6 }));
+  }
+  children.push(h("path", { key: "line", d: linePath, fill: "none", stroke: "#6b8afd", strokeWidth: 2 }));
+  if (penYI > 0 && penYI < totalYears) {
+    children.push(h("line", { key: "pen", x1: x(penYI), x2: x(penYI), y1: pad.top, y2: H - pad.bottom, stroke: "#50b464", strokeWidth: 1, strokeDasharray: "4,3", opacity: 0.5 }));
+    children.push(h("text", { key: "penT", x: x(penYI), y: pad.top - 5, fill: "#50b464", fontSize: 9, textAnchor: "middle" }, "Pension"));
+  }
+  children.push(h("line", { key: "zero", x1: pad.left, x2: W - pad.right, y1: y(0), y2: y(0), stroke: "#444", strokeWidth: 0.5 }));
+  yTicks.forEach((val, i) => children.push(h("text", { key: "yl" + i, x: pad.left - 6, y: y(val) + 3, fill: "#666", fontSize: 9, textAnchor: "end" }, "\u20ac" + fmt(val))));
+  xTicks.forEach((yr, i) => {
+    children.push(h("text", { key: "xl" + i, x: x(yr), y: H - pad.bottom + 16, fill: "#666", fontSize: 9, textAnchor: "middle" }, automationYear + yr));
+    children.push(h("text", { key: "xa" + i, x: x(yr), y: H - pad.bottom + 27, fill: "#555", fontSize: 8, textAnchor: "middle" }, "age " + (ageAtAutomation + yr)));
+  });
+  if (mcBands) {
+    children.push(h("line", { key: "lg1", x1: pad.left, x2: pad.left + 20, y1: pad.top + 4, y2: pad.top + 4, stroke: "#6b8afd", strokeWidth: 2 }));
+    children.push(h("text", { key: "lg1t", x: pad.left + 24, y: pad.top + 7, fill: "#888", fontSize: 9 }, "Deterministic"));
+    children.push(h("line", { key: "lg2", x1: pad.left + 110, x2: pad.left + 130, y1: pad.top + 4, y2: pad.top + 4, stroke: "#6b8afd", strokeWidth: 1.5, strokeDasharray: "4,3", opacity: 0.6 }));
+    children.push(h("text", { key: "lg2t", x: pad.left + 134, y: pad.top + 7, fill: "#888", fontSize: 9 }, "MC median"));
+    children.push(h("rect", { key: "lg3", x: pad.left + 210, y: pad.top, width: 10, height: 8, fill: "rgba(107,138,253,0.13)" }));
+    children.push(h("text", { key: "lg3t", x: pad.left + 224, y: pad.top + 7, fill: "#888", fontSize: 9 }, "25th\u201375th"));
+    children.push(h("rect", { key: "lg4", x: pad.left + 300, y: pad.top, width: 10, height: 8, fill: "rgba(107,138,253,0.07)" }));
+    children.push(h("text", { key: "lg4t", x: pad.left + 314, y: pad.top + 7, fill: "#888", fontSize: 9 }, "10th\u201390th"));
+  }
+  return h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "16px 16px 12px", marginBottom: 20 } },
+    h("div", { style: { color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 10 } }, "Portfolio projection"),
+    h("svg", { viewBox: "0 0 " + W + " " + H, width: "100%", style: { display: "block" } }, ...children));
+}
+
+function App() {
+  const [age, setAge] = useState(25);
+  const [automationYear, setAutomationYear] = useState(2038);
+  const [currentPortfolio, setCurrentPortfolio] = useState(20000);
+  const [yearsUntilWork, setYearsUntilWork] = useState(0);
+  const [monthlySavings, setMonthlySavings] = useState(1800);
+  const [grossMonthlySalary, setGrossMonthlySalary] = useState(3500);
+  const [realReturn, setRealReturn] = useState(5);
+  const [withdrawalRate, setWithdrawalRate] = useState(3.5);
+  const [monthlyExpenses, setMonthlyExpenses] = useState(1200);
+  const [lifeExpectancy, setLifeExpectancy] = useState(90);
+  const [incomeReduction, setIncomeReduction] = useState(100);
+  const [taxEnabled, setTaxEnabled] = useState(true);
+  const [monteCarloEnabled, setMonteCarloEnabled] = useState(false);
+  const [returnVolatility, setReturnVolatility] = useState(15);
+  const [safetyNetEnabled, setSafetyNetEnabled] = useState(false);
+
+  const currentYear = 2026;
+  const pensionStartAge = 65;
+
+  const results = useMemo(() => {
+    const yearsUntilAutomation = Math.max(0, automationYear - currentYear);
+    const ageAtAutomation = age + yearsUntilAutomation;
+    const retirementYears = Math.max(0, lifeExpectancy - ageAtAutomation);
+    const r = realReturn / 100;
+    const monthlyR = Math.pow(1 + r, 1 / 12) - 1;
+    const studentYears = Math.min(yearsUntilWork, yearsUntilAutomation);
+    let portfolio = currentPortfolio, totalContributions = currentPortfolio;
+    for (let m = 0; m < studentYears * 12; m++) portfolio *= 1 + monthlyR;
+    const workingYears = Math.max(0, yearsUntilAutomation - yearsUntilWork);
+    for (let m = 0; m < workingYears * 12; m++) { portfolio *= 1 + monthlyR; portfolio += monthlySavings; totalContributions += monthlySavings; }
+    const portfolioAtAutomation = portfolio;
+    const costBasisRatio = Math.min(1, totalContributions / Math.max(1, portfolioAtAutomation));
+    let monthlyPension = 0;
+    const annualPensionableSalary = grossMonthlySalary * 12;
+    const workStartAge = age + yearsUntilWork;
+    for (let y = 0; y < workingYears; y++) monthlyPension += (annualPensionableSalary * pensionAccrualRate(workStartAge + y)) / 12;
+    const yearsUntilPension = Math.max(0, pensionStartAge - ageAtAutomation);
+    const residualIncome = grossMonthlySalary * (1 - incomeReduction / 100);
+    const netExpensesPrePension = Math.max(0, monthlyExpenses - residualIncome);
+    const netExpensesPostPension = Math.max(0, monthlyExpenses - residualIncome - monthlyPension);
+    const annualNetExpensesPrePension = netExpensesPrePension * 12;
+    let annualGrossNeededPrePension = annualNetExpensesPrePension;
+    if (taxEnabled && costBasisRatio < 1) annualGrossNeededPrePension = grossForNet(annualNetExpensesPrePension, costBasisRatio);
+    const neededPortfolio = annualGrossNeededPrePension / (withdrawalRate / 100);
+    const annualGrossWithdrawal = portfolioAtAutomation * (withdrawalRate / 100);
+    let annualNetWithdrawal = annualGrossWithdrawal;
+    if (taxEnabled) annualNetWithdrawal -= finnishCapGainsTax(annualGrossWithdrawal, costBasisRatio);
+    const sustainableMonthly = annualNetWithdrawal / 12 + residualIncome;
+    const constReturn = () => monthlyR;
+    const depletion = runDepletion(portfolioAtAutomation, totalContributions, constReturn, ageAtAutomation, pensionStartAge, netExpensesPrePension, netExpensesPostPension, taxEnabled, safetyNetEnabled, grossMonthlySalary, workingYears);
+    const yearsLasts = depletion.months / 12;
+    const timeline = depletion.yearly;
+    let monteCarlo = null;
+    if (monteCarloEnabled) {
+      const N = 300, annualVol = returnVolatility / 100;
+      const seed = Math.round(age * 1000 + automationYear * 100 + currentPortfolio * 0.01 + monthlySavings + realReturn * 10 + returnVolatility);
+      const rng = mulberry32(seed);
+      const maxYears = Math.min(retirementYears, 100);
+      const simDM = [], simY = [];
+      for (let sim = 0; sim < N; sim++) {
+        let cc = 0; const rets = [];
+        const gr = () => { if (cc >= rets.length) { const z = normalRandom(rng); rets.push(Math.pow(1 + r + annualVol * z, 1/12) - 1); } return rets[cc++]; };
+        const res = runDepletion(portfolioAtAutomation, totalContributions, gr, ageAtAutomation, pensionStartAge, netExpensesPrePension, netExpensesPostPension, taxEnabled, safetyNetEnabled, grossMonthlySalary, workingYears);
+        simDM.push(res.months); simY.push(res.yearly);
+      }
+      simDM.sort((a, b) => a - b);
+      const pct = (arr, p) => arr[Math.floor(arr.length * p)] || arr[arr.length - 1];
+      const mcBands = [];
+      for (let yr = 0; yr <= maxYears; yr++) {
+        const vals = simY.map(s => s[yr] !== undefined ? s[yr] : 0).sort((a, b) => a - b);
+        mcBands.push({ p10: pct(vals, 0.10), p25: pct(vals, 0.25), p50: pct(vals, 0.50), p75: pct(vals, 0.75), p90: pct(vals, 0.90) });
+      }
+      monteCarlo = { mcYearsP10: pct(simDM, 0.10) / 12, mcYearsP50: pct(simDM, 0.50) / 12, mcYearsP90: pct(simDM, 0.90) / 12, mcBands };
+    }
+    let lo = 0, hi = 20000, neededSavings = null;
+    if (workingYears > 0) {
+      for (let iter = 0; iter < 100; iter++) {
+        const mid = (lo + hi) / 2; let p = currentPortfolio;
+        for (let m = 0; m < studentYears * 12; m++) p *= 1 + monthlyR;
+        for (let m = 0; m < workingYears * 12; m++) { p *= 1 + monthlyR; p += mid; }
+        if (p < neededPortfolio) lo = mid; else hi = mid;
+      }
+      neededSavings = Math.ceil((lo + hi) / 2);
+    }
+    let loR = -0.05, hiR = 0.40;
+    for (let iter = 0; iter < 100; iter++) {
+      const midR = (loR + hiR) / 2, mR = Math.pow(1 + Math.max(0, midR), 1/12) - 1;
+      let p = currentPortfolio;
+      for (let m = 0; m < studentYears * 12; m++) p *= 1 + mR;
+      for (let m = 0; m < workingYears * 12; m++) { p *= 1 + mR; p += monthlySavings; }
+      if (p < neededPortfolio) loR = midR; else hiR = midR;
+    }
+    const neededReturn = ((loR + hiR) / 2) * 100;
+    const effectiveTaxRate = taxEnabled && annualGrossWithdrawal > 0 ? (finnishCapGainsTax(annualGrossWithdrawal, costBasisRatio) / annualGrossWithdrawal) * 100 : 0;
+    const safetyNetSummary = safetyNetEnabled ? { ansioMonthly: Math.min(grossMonthlySalary * 0.58, 2500), ansioMonths: workingYears >= 0.5 ? 13 : 0, tyomarkkinatuki: 800, asumistuki: 400 } : null;
+    return { yearsUntilAutomation, ageAtAutomation, retirementYears, workingYears, portfolioAtAutomation, neededPortfolio, sustainableMonthly, neededSavings, yearsLasts: yearsLasts >= 100 ? "100+" : yearsLasts.toFixed(1), gap: neededPortfolio - portfolioAtAutomation, neededReturn, monthlyPension, yearsUntilPension, costBasisRatio, effectiveTaxRate, residualIncome, netExpensesPrePension, netExpensesPostPension, timeline, monteCarlo, safetyNetSummary };
+  }, [age, automationYear, currentPortfolio, yearsUntilWork, monthlySavings, grossMonthlySalary, realReturn, withdrawalRate, monthlyExpenses, lifeExpectancy, incomeReduction, taxEnabled, monteCarloEnabled, returnVolatility, safetyNetEnabled]);
+
+  const shortfall = results.gap > 0;
+
+  return h("div", { style: { background: "#141417", color: "#e8e8e8", minHeight: "100vh", fontFamily: "'Inter', -apple-system, sans-serif", padding: "32px 20px" } },
+    h("div", { style: { maxWidth: 640, margin: "0 auto" } },
+      h("h1", { style: { fontSize: 22, fontWeight: 700, color: "#fff", marginBottom: 4, letterSpacing: -0.5 } }, "Automation Survival Calculator"),
+      h("p", { style: { color: "#777", fontSize: 13, marginBottom: 28, lineHeight: 1.5 } }, "How much do you need invested to sustain yourself if automation reduces or eliminates your income? All figures in real (inflation-adjusted) terms. Includes Finnish capital gains tax and pension accrual."),
+
+      // Summary bar
+      h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "14px 16px", marginBottom: 20, display: "flex", gap: 24, flexWrap: "wrap" } },
+        h("div", null, h("span", { style: { color: "#666", fontSize: 11 } }, "WORK YEARS"), h("div", { style: { color: "#e8e8e8", fontSize: 16, fontWeight: 600 } }, results.workingYears)),
+        h("div", null, h("span", { style: { color: "#666", fontSize: 11 } }, "AGE AT AUTOMATION"), h("div", { style: { color: "#e8e8e8", fontSize: 16, fontWeight: 600 } }, results.ageAtAutomation)),
+        h("div", null, h("span", { style: { color: "#666", fontSize: 11 } }, "YEARS TO FUND"), h("div", { style: { color: "#e8e8e8", fontSize: 16, fontWeight: 600 } }, results.retirementYears)),
+        results.monthlyPension > 0 && h("div", null, h("span", { style: { color: "#666", fontSize: 11 } }, "PENSION AT 65"), h("div", { style: { color: "#e8e8e8", fontSize: 16, fontWeight: 600 } }, "\u20ac" + fmt(results.monthlyPension) + "/mo"))),
+
+      // Your situation
+      h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "20px 20px 8px", marginBottom: 20 } },
+        h("div", { style: { color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 14 } }, "Your situation"),
+        h(Slider, { label: "Your age", value: age, onChange: setAge, min: 18, max: 50, unit: " yrs" }),
+        h(Slider, { label: "Expected automation year", value: automationYear, onChange: setAutomationYear, min: 2027, max: 2060, format: (v) => v + " (" + (v - currentYear) + " yrs from now)" }),
+        h(Slider, { label: "Income reduction at automation", value: incomeReduction, onChange: setIncomeReduction, min: 0, max: 100, step: 10, unit: "%", tooltip: "100% = full job loss. Lower values model partial automation (reduced hours/wages)." }),
+        h(Slider, { label: "Current portfolio", value: currentPortfolio, onChange: setCurrentPortfolio, min: 0, max: 200000, step: 1000, unit: "\u20ac" }),
+        h(Slider, { label: "Years until you start working", value: yearsUntilWork, onChange: setYearsUntilWork, min: 0, max: 6, unit: " yrs" }),
+        h(Slider, { label: "Gross monthly salary", value: grossMonthlySalary, onChange: setGrossMonthlySalary, min: 2000, max: 8000, step: 100, unit: "\u20ac", tooltip: "Used for pension accrual and residual income calculations." }),
+        h(Slider, { label: "Monthly savings once working", value: monthlySavings, onChange: setMonthlySavings, min: 0, max: 5000, step: 50, unit: "\u20ac" })),
+
+      // Assumptions
+      h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "20px 20px 8px", marginBottom: 20 } },
+        h("div", { style: { color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 14 } }, "Assumptions"),
+        h(Slider, { label: "Real annual return (after inflation)", value: realReturn, onChange: setRealReturn, min: 0, max: 20, step: 0.5, unit: "%" }),
+        h(Slider, { label: "Safe withdrawal rate", value: withdrawalRate, onChange: setWithdrawalRate, min: 2, max: 6, step: 0.5, unit: "%" }),
+        h(Slider, { label: "Monthly expenses at automation (today's \u20ac)", value: monthlyExpenses, onChange: setMonthlyExpenses, min: 500, max: 3000, step: 50, unit: "\u20ac" }),
+        h(Slider, { label: "Life expectancy", value: lifeExpectancy, onChange: setLifeExpectancy, min: 75, max: 100, unit: " yrs" }),
+        h("div", { style: { marginBottom: 16 } }, h("label", { style: { color: "#c4c4c4", fontSize: 13, display: "flex", alignItems: "center", gap: 8, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: taxEnabled, onChange: (e) => setTaxEnabled(e.target.checked), style: { accentColor: "#6b8afd" } }), "Finnish capital gains tax on withdrawals (30% / 34%)")),
+        h("div", { style: { marginBottom: 16 } }, h("label", { style: { color: "#c4c4c4", fontSize: 13, display: "flex", alignItems: "center", gap: 8, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: safetyNetEnabled, onChange: (e) => setSafetyNetEnabled(e.target.checked), style: { accentColor: "#6b8afd" } }), "Finnish social safety net (unemployment benefits + housing allowance)")),
+        h("div", { style: { marginBottom: 16 } }, h("label", { style: { color: "#c4c4c4", fontSize: 13, display: "flex", alignItems: "center", gap: 8, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: monteCarloEnabled, onChange: (e) => setMonteCarloEnabled(e.target.checked), style: { accentColor: "#6b8afd" } }), "Monte Carlo simulation (volatile returns)")),
+        monteCarloEnabled && h(Slider, { label: "Return volatility (std deviation)", value: returnVolatility, onChange: setReturnVolatility, min: 5, max: 30, step: 1, unit: "%", tooltip: "Annual standard deviation of returns. ~15% is typical for a global equity portfolio." })),
+
+      // Safety net info
+      safetyNetEnabled && results.safetyNetSummary && h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "14px 16px", marginBottom: 20, fontSize: 13, color: "#999", lineHeight: 1.7 } },
+        h("div", { style: { color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 8 } }, "Social safety net (estimated)"),
+        results.safetyNetSummary.ansioMonths > 0 && h("div", null, "Ansiopaivaraha (~" + results.safetyNetSummary.ansioMonths + " months): ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.safetyNetSummary.ansioMonthly) + "/mo")),
+        h("div", null, "Tyomarkkinatuki (after): ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.safetyNetSummary.tyomarkkinatuki) + "/mo")),
+        h("div", null, "Asumistuki (housing allowance): ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.safetyNetSummary.asumistuki) + "/mo")),
+        h("div", { style: { color: "#666", fontSize: 11, marginTop: 6 } }, "Simplified model. Actual benefits depend on work history, municipality, household size, and asset tests. Ansiopaivaraha requires membership in an unemployment fund.")),
+
+      // Income breakdown
+      (results.residualIncome > 0 || results.monthlyPension > 0) && h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: "14px 16px", marginBottom: 20, fontSize: 13, color: "#999", lineHeight: 1.7 } },
+        h("div", { style: { color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 8 } }, "Income breakdown after automation"),
+        results.residualIncome > 0 && h("div", null, "Residual income: ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.residualIncome) + "/mo"), " (" + (100 - incomeReduction) + "% of salary)"),
+        results.monthlyPension > 0 && h("div", null, "Pension (from age " + pensionStartAge + "): ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.monthlyPension) + "/mo")),
+        h("div", { style: { marginTop: 4 } }, "Net expenses from portfolio: ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.netExpensesPrePension) + "/mo"),
+          results.monthlyPension > 0 && results.yearsUntilPension > 0 && h("span", null, " (\u20ac" + fmt(results.netExpensesPostPension) + "/mo after pension starts)")),
+        taxEnabled && results.effectiveTaxRate > 0 && h("div", { style: { marginTop: 4 } }, "Effective tax rate on withdrawals: ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, results.effectiveTaxRate.toFixed(1) + "%"),
+          h("span", { style: { color: "#666" } }, " (cost basis " + (results.costBasisRatio * 100).toFixed(0) + "% of portfolio)"))),
+
+      // Result cards
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 20 } },
+        h(ResultCard, { label: "Portfolio at automation", value: "\u20ac" + fmt(results.portfolioAtAutomation), sublabel: "after " + results.workingYears + " yrs of work" }),
+        h(ResultCard, { label: "Portfolio needed", value: "\u20ac" + fmt(results.neededPortfolio), sublabel: withdrawalRate + "% SWR" + (taxEnabled ? " (tax-adjusted)" : "") })),
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 20 } },
+        h(ResultCard, { label: "Sustainable monthly income", value: "\u20ac" + fmt(results.sustainableMonthly), sublabel: taxEnabled ? "net after tax + residual income" : "from portfolio + residual income", warn: results.sustainableMonthly < monthlyExpenses }),
+        h(ResultCard, { label: "Portfolio lasts", value: results.yearsLasts + " yrs",
+          sublabel: results.monteCarlo ? "MC 10th\u201390th: " + (results.monteCarlo.mcYearsP10 >= 100 ? "100+" : results.monteCarlo.mcYearsP10.toFixed(0)) + "\u2013" + (results.monteCarlo.mcYearsP90 >= 100 ? "100+" : results.monteCarlo.mcYearsP90.toFixed(0)) + " yrs" : "at \u20ac" + fmt(monthlyExpenses) + "/mo spending",
+          warn: parseFloat(results.yearsLasts) < results.retirementYears })),
+
+      // Chart
+      h(PortfolioChart, { timeline: results.timeline, mcBands: results.monteCarlo ? results.monteCarlo.mcBands : null, automationYear, lifeExpectancy, pensionStartAge, ageAtAutomation: results.ageAtAutomation }),
+
+      // Shortfall / on track
+      shortfall && h("div", { style: { background: "#1c1c20", borderRadius: 12, padding: 20, marginBottom: 20, borderLeft: "3px solid #c85040" } },
+        h("div", { style: { color: "#c85040", fontSize: 13, fontWeight: 600, marginBottom: 8 } }, "Shortfall: \u20ac" + fmt(results.gap)),
+        h("div", { style: { color: "#999", fontSize: 13, lineHeight: 1.6 } },
+          results.neededSavings !== null && h("div", null, "To close the gap, you'd need to save ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, "\u20ac" + fmt(results.neededSavings) + "/mo"), " once working (at " + realReturn + "% real returns)."),
+          h("div", { style: { marginTop: 6 } }, "Or, keeping savings at \u20ac" + fmt(monthlySavings) + "/mo, you'd need ", h("span", { style: { color: "#e8e8e8", fontWeight: 600 } }, (results.neededReturn > 40 ? ">40" : results.neededReturn.toFixed(1)) + "% real annual returns"), "."))),
+      !shortfall && h("div", { style: { background: "rgba(80,180,100,0.08)", border: "1px solid rgba(80,180,100,0.2)", borderRadius: 12, padding: 20, marginBottom: 20 } },
+        h("div", { style: { color: "#50b464", fontSize: 13, fontWeight: 600 } }, "On track \u2014 projected portfolio exceeds target by \u20ac" + fmt(-results.gap))),
+
+      // Disclaimer
+      h("div", { style: { color: "#555", fontSize: 11, lineHeight: 1.6, marginTop: 8 } },
+        "Simplified model. Assumes constant real returns (actual returns are volatile \u2014 enable Monte Carlo for stochastic simulation), constant savings rate, and plans to age " + lifeExpectancy + ". Finnish capital gains tax modeled as 30% on first \u20ac30k gains, 34% above. Pension accrual uses TyEL rates (1.5% under 53, 1.9% for 53\u201362). Safety net benefits are rough approximations \u2014 actual amounts depend on work history, fund membership, municipality, and means testing. Does not model partial withdrawal tax optimization (timing gains across years) or the possibility that automation may be more gradual than modeled.")));
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(h(React.StrictMode, null, h(App)));
+</script>
+</body>
+</html>
